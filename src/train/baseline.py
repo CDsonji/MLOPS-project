@@ -8,8 +8,11 @@ import numpy as np
 import pandas as pd
 
 from src.common.params import load_params
-from src.evaluate.nce import evaluate
+from src.common.params import load_params, publisher_column
+from src.evaluate.nce import evaluate, load_scored_day
+from src.features.build import build_features
 from src.train.model import MODELS_ROOT, save_model, write_train_info
+from ta_kit import nce
 
 MODEL_DIR = MODELS_ROOT / "baseline"
 METRICS_PATH = Path("metrics/p1.json")
@@ -24,16 +27,51 @@ class BaselineModel(mlflow.pyfunc.PythonModel):
 
     def predict(self, context, model_input: pd.DataFrame, params=None) -> np.ndarray:
         """model_input is the output of build_features; returns one click probability per row."""
-        # build_features must therefore also return what this needs, such as the impression counts compared with k.
-        raise NotImplementedError("TODO(student): src/train/baseline.py BaselineModel.predict")
+        pub_imps = model_input["publisher_imps"].to_numpy()
+        dev_imps = model_input["device_model_imps"].to_numpy()
+
+        pub_ctr = model_input["publisher_ctr"].to_numpy()
+        dev_ctr = model_input["device_model_ctr"].to_numpy()
+        global_ctr = model_input["global_ctr"].to_numpy()
+
+        # Backoff: publisher -> device_model -> global
+        preds = np.where(
+            pub_imps >= self.k,
+            pub_ctr,
+            np.where(dev_imps >= self.k, dev_ctr, global_ctr),
+        )
+        return np.asarray(preds, dtype=np.float64)
 
 
 def tune(params: dict) -> tuple[BaselineModel, dict]:
     """The model and feature parameters (see build_features) with the lowest NCE on params.baseline.tune_day."""
-    # Read the day with load_scored_day(tune_day) of src/evaluate/nce.py, build the features once per alpha, then
-    # score() each k.
-    # Never read eval_day here: it is the day the baseline is reported on.
-    raise NotImplementedError("TODO(student): src/train/baseline.py tune")
+    from src.common.io import read_stats_day
+
+    tune_day = params["baseline"]["tune_day"]
+    k_grid = params["baseline"]["k_grid"]
+    alpha_grid = params["baseline"]["alpha_grid"]
+    pub_col = publisher_column(params)
+
+    raw, y = load_scored_day(tune_day)
+    stats = read_stats_day(tune_day)
+
+    best_nce = float("inf")
+    best_model = None
+    best_feature_params = None
+
+    for alpha in alpha_grid:
+        feature_params = {"publisher_col": pub_col, "alpha": alpha}
+        features = build_features(raw=raw, stats=stats, params=feature_params)
+        for k in k_grid:
+            model = BaselineModel(k=k)
+            preds = model.predict(context=None, model_input=features)
+            score = nce(y, preds)
+            if score < best_nce:
+                best_nce = score
+                best_model = model
+                best_feature_params = feature_params
+
+    return best_model, best_feature_params
 
 
 def main() -> None:

@@ -3,6 +3,11 @@
 import json
 import sys
 
+import subprocess
+from pathlib import Path
+
+import yaml
+
 import mlflow
 
 from src.common.params import PLACEHOLDER_STUDENT_ID, load_params, model_name
@@ -14,14 +19,21 @@ CHAMPION_ALIAS = "champion"
 
 def read_git_commit() -> str:
     """HEAD's sha, with a "-dirty" suffix when files other than dvc.lock and metrics/ have uncommitted changes."""
-    # Untracked files that git does not ignore count as changes. dvc.lock and metrics/ do not, because `make train`
-    # itself rewrites them on a clean clone.
-    raise NotImplementedError("TODO(student): src/train/register.py read_git_commit")
+    sha = subprocess.check_output(["git", "rev-parse", "HEAD"], text=True).strip()
+    status = subprocess.check_output(
+        ["git", "status", "--porcelain", "--", ".", ":!dvc.lock", ":!metrics/"],
+        text=True,
+    ).strip()
+    return f"{sha}-dirty" if status else sha
 
 
 def read_data_hash() -> str:
     """The md5 of the ingest stage's data/clean output in dvc.lock, with its .dir suffix: the training data's hash."""
-    raise NotImplementedError("TODO(student): src/train/register.py read_data_hash")
+    lock = yaml.safe_load(Path("dvc.lock").read_text())
+    for out in lock["stages"]["ingest"]["outs"]:
+        if out["path"] == "data/clean":
+            return out["md5"]
+    raise ValueError("data/clean output not found in dvc.lock under stage 'ingest'")
 
 
 def log_and_register(model_folder: str, registered_name: str, lineage: dict[str, str]) -> str:
