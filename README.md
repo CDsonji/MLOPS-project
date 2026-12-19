@@ -49,7 +49,27 @@ set another one, such as `export MLFLOW_PORT=5050`.
 
 ## Design
 
-TODO: at most one page, answering the three questions of the handout's Design section.
+### 1. What is predicted, for whom, and how it is used
+This system predicts the **Click-Through Rate (CTR)**—the calibrated probability $p \in [0, 1]$ that a user will click on a mobile advertisement impression (`click = 1`). It serves an **ad network / ad server** operating across mobile websites (`slice: site`, where `publisher = site_id`). Whenever an ad slot is about to be rendered, the ad server queries the prediction service with the impression context (excluding `click`), and uses the returned probability directly for **ranking and pricing** candidate ads. Because the predicted values feed into bidding and expected-value calculations, the probabilities must be well-calibrated (e.g., a predicted 3% CTR should correspond to roughly 3 clicks per 100 impressions).
+
+### 2. Why NCE is used instead of AUC or accuracy
+The sole evaluation metric for this project is **Normalized Cross-Entropy (NCE)**, defined as the model's log loss divided by the log loss of a constant predictor equal to the evaluation day's mean CTR ($\bar{y}$), computed via `ta_kit.nce(y, p)`:
+
+$$\text{NCE} = \frac{-\frac{1}{N}\sum_{i=1}^N \left[y_i \log p_i + (1 - y_i)\log(1 - p_i)\right]}{-\left[\bar{y}\log \bar{y} + (1 - \bar{y})\log(1 - \bar{y})\right]}$$
+
+An NCE of `1.0` means the model is no better than predicting the average CTR; lower is better. NCE is preferred over AUC and accuracy for two reasons:
+- **Calibration sensitivity:** AUC only measures ranking quality (pairwise ordering) and is completely invariant to monotonic rescaling—so a model with badly miscalibrated probabilities can still achieve a high AUC while causing severe pricing errors in the ad server. NCE penalizes uncalibrated probabilities directly through log loss.
+- **Class imbalance and normalization:** CTR data is noisy and imbalanced (most impressions are not clicked). Accuracy can look artificially high by always predicting the majority class (`0`), whereas NCE normalizes log loss against the baseline entropy of the evaluation day's true CTR, making comparisons meaningful across days with different base click rates.
+
+### 3. What the CTR stats table contains and why it prevents data leakage
+The CTR stats table (`stats/day=YYYYMMDD/part.parquet`) stores cumulative historical impression and click counts used when scoring day `d` (`20141022`–`20141024`). It follows `STATS_SCHEMA`:
+- `day` (`int32`): the target day the stats are used *for* (e.g., `20141024`).
+- `key_type` (`string`): the aggregation level—`global`, `publisher` (`site_id`), `device_model`, and `hour_of_day`.
+- `key` (`string`): the specific key value (`"all"` for `global`, `site_id` values, `device_model` values, or `"0"`–`"23"` for `hour_of_day`).
+- `imps` (`int64`): total impressions observed for that `(key_type, key)` on earlier days.
+- `clicks` (`int64`): total clicks observed for that `(key_type, key)` on earlier days.
+
+**Why it cannot cause data leakage:** In `src/stats/build.py` (`compute_stats`), the Polars lazy scan explicitly filters cleaned logs to `day < target_day` before aggregating. As a result, stats for day 2 (`20141022`) use only day 1; stats for day 3 (`20141023`) use days 1–2; and stats for day 4 (`20141024`) use days 1–3. No label (`click`) from the day being scored—or any future day—ever enters its features. Smoothed CTRs are computed dynamically in `src/features/build.py` (`(clicks + alpha * prior) / (imps + alpha)`) using only that day's leak-free table, and hyperparameters (`k` and `alpha`) are tuned strictly on `tune_day` (`20141023`) before evaluating on `eval_day` (`20141024`).
 
 ---
 
