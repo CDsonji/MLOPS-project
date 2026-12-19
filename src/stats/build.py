@@ -19,7 +19,58 @@ def compute_stats(clean_root: Path, day: int, key_types: list[str], publisher_co
     # pandas frames, so read only the columns you need, or use polars or duckdb, e.g.
     # pl.scan_parquet(clean_root / "*" / "part.parquet", hive_partitioning=False) filtered on its `day` column
     # (hive_partitioning=False, or polars adds a second `day` column from the folder names).
-    raise NotImplementedError("TODO(student): src/stats/build.py compute_stats")
+    # Map each key_type name to the column it groups on (for non-global keys).
+    col_map = {
+        "publisher": publisher_col,
+        "device_model": "device_model",
+        "hour_of_day": "hour_of_day",
+    }
+
+    needed_cols = ["day", "click"] + [
+        col_map.get(kt, kt) for kt in key_types if kt != "global"
+    ]
+    needed_cols = list(dict.fromkeys(needed_cols))  # deduplicate while preserving order
+
+    # Scan lazily and filter strictly to days < day to prevent data leakage.
+    lf = (
+        pl.scan_parquet(clean_root / "*" / "part.parquet", hive_partitioning=False)
+        .select(needed_cols)
+        .filter(pl.col("day") < day)
+    )
+
+    parts: list[pl.DataFrame] = []
+    for kt in key_types:
+        if kt == "global":
+            df = (
+                lf.select(
+                    pl.lit(day, dtype=pl.Int32).alias("day"),
+                    pl.lit("global", dtype=pl.String).alias("key_type"),
+                    pl.lit("all", dtype=pl.String).alias("key"),
+                    pl.len().cast(pl.Int64).alias("imps"),
+                    pl.col("click").sum().cast(pl.Int64).alias("clicks"),
+                )
+                .collect()
+            )
+        else:
+            col_name = col_map.get(kt, kt)
+            df = (
+                lf.group_by(pl.col(col_name).cast(pl.String).alias("key"))
+                .agg(
+                    pl.len().cast(pl.Int64).alias("imps"),
+                    pl.col("click").sum().cast(pl.Int64).alias("clicks"),
+                )
+                .select(
+                    pl.lit(day, dtype=pl.Int32).alias("day"),
+                    pl.lit(kt, dtype=pl.String).alias("key_type"),
+                    pl.col("key"),
+                    pl.col("imps"),
+                    pl.col("clicks"),
+                )
+                .collect()
+            )
+        parts.append(df)
+
+    return pl.concat(parts)
 
 
 def days_before(first: int, end: int) -> list[int]:
